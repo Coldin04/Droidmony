@@ -1,9 +1,14 @@
 // Exercise the actual HPS command off screen in a running HarmonyOS container.
 #include "vulkan/icd.cc"
+#include <math.h>
 extern "C" int HiLogPrint(int,int,unsigned,const char*,const char*,...){ return 0; }
 #define CHECK(call) do { VkResult result=(call); if(result){ printf("%s: %d\n",#call,result); return 1; } } while(0)
 
 static_assert(blur_set(4)==3&&blur_set(5)==3&&blur_set(6)==5&&blur_set(8)==5);
+static_assert(kgsl_policy(0,HpsPolicy::direct)==HpsPolicy::normal);
+static_assert(kgsl_policy(3,HpsPolicy::direct)==HpsPolicy::direct);
+static_assert(kgsl_policy(4,HpsPolicy::off)==HpsPolicy::normal);
+static_assert(needs_direct(false,VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT));
 static VkPhysicalDeviceMemoryProperties memory;
 static uint32_t type_for(VkMemoryRequirements r,VkMemoryPropertyFlags flags){
     for(u32 j=0;j<memory.memoryTypeCount;j++)
@@ -67,7 +72,7 @@ static int test(VkDevice d,VkQueue queue,VkCommandBuffer c,u32 sw,u32 sh,float s
     D(vkCmdCopyBufferToImage)(c,buf,images[0],ib.newLayout,1,&region);
     ib.oldLayout=ib.newLayout; ib.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     ib.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
-    D(vkCmdPipelineBarrier)(c,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,1,&ib);
+    D(vkCmdPipelineBarrier)(c,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,nullptr,0,nullptr,1,&ib);
     CHECK(x_vkEndCommandBuffer(c));
     if(run())return 1;
     CHECK(x_vkBeginCommandBuffer(c,&start));
@@ -92,11 +97,20 @@ static int test(VkDevice d,VkQueue queue,VkCommandBuffer c,u32 sw,u32 sh,float s
     CHECK(x_vkEndCommandBuffer(c));
     if(run())return 1;
     u32 errors=0;
+    int worst=0;
+    // Convolving a step edge with a Gaussian gives its cumulative distribution.
+    auto edge=[&](u32 x,u32 width,u32 original){
+        float delta=(x+.5f)*original/width-float(original/2);
+        return int(127.5f*(1+erff(delta/(sigma*1.414214f)))+.5f);
+    };
     for(u32 y=0;y<h;y++){
         u32 *row=pixels+y*w,mid=row[w/2]&255;
         if((row[0]&0xffff00ff)!=0xff0000ff||(row[w-1]&0xffff00ff)!=0xffff0000||mid<80||mid>135)errors++;
         for(u32 x=0;x<w;x++){
             u32 green=row[x]>>8&255;
+            int dx=abs(int(row[x]&255)-(255-edge(x,w,sw))),dy=abs(int(green)-edge(y,h,sh));
+            if(dx>worst)worst=dx;
+            if(dy>worst)worst=dy;
             if((row[x]>>24)!=255||(x&&(row[x]&255)>(row[x-1]&255))||
                (y&&green<(pixels[(y-1)*w+x]>>8&255))||
                (!y&&green>2)||(y==h-1&&green<253)||(y==h/2&&(green<120||green>165)))errors++;
@@ -110,21 +124,48 @@ static int test(VkDevice d,VkQueue queue,VkCommandBuffer c,u32 sw,u32 sh,float s
         D(vkDestroyImageView)(d,views[j],nullptr); D(vkDestroyImage)(d,images[j],nullptr);
         D(vkFreeMemory)(d,mem[j],nullptr);
     }
-    return errors!=0;
+    printf("max edge deviation: %d/255\n",worst);
+    return errors!=0||worst>8;
 }
-int main(){
+int main(int argc,char**argv){
     setvbuf(stdout,nullptr,_IONBF,0);
+    int fd=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC);
+    u32 kgsl_mode=fd>=0?kgsl_ubwc(fd):0;
+    if(fd>=0){ printf("KGSL UBWC mode=%u\n",kgsl_mode); close(fd); }
+    bool direct=argc==2&&!strcmp(argv[1],"--direct");
+    bool off=argc==2&&!strcmp(argv[1],"--off");
+    if(argc>1&&(argc!=2||(!direct&&!off&&strcmp(argv[1],"--info")))){
+        puts("usage: blur [--info|--direct|--off]"); return 2;
+    }
+    if((direct||off)&&fd>=0&&kgsl_policy(kgsl_mode,ubwc3_policy)==HpsPolicy::normal&&!turnip_sysmem())return 1;
     VkApplicationInfo app={VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion=VK_API_VERSION_1_1;
     VkInstanceCreateInfo ic={VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ic.pApplicationInfo=&app;
     VkInstance in; CHECK(x_vkCreateInstance(&ic,nullptr,&in));
     u32 count=1; VkPhysicalDevice pd; CHECK(I(vkEnumeratePhysicalDevices)(in,&count,&pd));
     VkPhysicalDeviceProperties pp; I(vkGetPhysicalDeviceProperties)(pd,&pp);
     printf("%s: maxBoundDescriptorSets=%u\n",pp.deviceName,pp.limits.maxBoundDescriptorSets);
+    VkFormatProperties fp;
+    I(vkGetPhysicalDeviceFormatProperties)(pd,VK_FORMAT_R16G16B16A16_SFLOAT,&fp);
+    printf("RGBA16F optimal features=%#x\n",fp.optimalTilingFeatures);
+    if(argc==2&&!strcmp(argv[1],"--info"))return 0;
+    if(direct)hps_policy=HpsPolicy::direct;
+    if(off)hps_policy=HpsPolicy::off;
     I(vkGetPhysicalDeviceMemoryProperties)(pd,&memory);
     float priority=1;
     VkDeviceQueueCreateInfo queue={VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,nullptr,0,0,1,&priority};
     VkDeviceCreateInfo dc={VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dc.queueCreateInfoCount=1; dc.pQueueCreateInfos=&queue;
     VkDevice d; CHECK(x_vkCreateDevice(pd,&dc,nullptr,&d));
+    u32 effects=1,effect=0;
+    CHECK(x_vkQueryHpsEffectTypeHUAWEI(d,&effects,&effect));
+    if(hps_policy==HpsPolicy::off){
+        puts("HPS disabled");
+        x_vkDestroyDevice(d,nullptr);
+        return effects!=0;
+    }
+    if(effects!=1||effect!=HPS_GAUSS)return 1;
+    auto*b=blur_for(d);
+    printf("HPS %s, set %u, TU_DEBUG=%s\n",b->direct?"direct":"compute",b->set_index,getenv("TU_DEBUG")?getenv("TU_DEBUG"):"");
+    if(direct&&!b->direct)return 1;
     VkQueue q; D(vkGetDeviceQueue)(d,0,0,&q);
     VkCommandPoolCreateInfo pc={VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,0};
     VkCommandPool pool; CHECK(D(vkCreateCommandPool)(d,&pc,nullptr,&pool));

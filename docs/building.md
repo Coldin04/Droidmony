@@ -29,6 +29,9 @@ Then:
 * `sh tools/licenses.sh` after changing a dependency: is every library on the app's page of licences?
 * `tests/` holds small programs for the runtime, each with its use in its head.
 * After `sh drivers/build.sh`, run `sh tests/blur.sh` and copy `build/tests/blur` into the running guest. Run it there to check the HPS descriptor set limit, scaling, both blur axes and reuse of larger work images. The timings include queue submission and waiting for the GPU, excluding upload and readback.
+  `blur --info` prints the KGSL compression mode, set limit and format flags without submitting GPU work. `blur --direct` exercises the single-pass shader and `blur --off` checks that no HPS effects are advertised. These overrides only affect the test process.
+* Experimental KGSL builds for [#31](https://github.com/NarYuki/Droidmony/issues/31): `DROIDMONY_UBWC3=direct sh build.sh all` selects single-pass blur on kernels reporting UBWC 3. Use `DROIDMONY_UBWC3=off sh build.sh all` for the comparison build without HPS on those kernels. Both request `sysmem,noubwc` before loading Turnip. Check the `mshvk` log for the actual selection. A normal `sh build.sh all` removes the override. A plain `sh build.sh` reuses whichever drivers were built last.
+  The original HPS path has been associated with kernel crashes on affected devices. The single-pass alternative still needs testing on that hardware. A successful off-screen test alone does not establish stability in the compositor.
 
 ## Folders
 | Folder | What |
