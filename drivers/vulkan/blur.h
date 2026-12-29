@@ -1,9 +1,16 @@
 // HPS: the blur that Huawei's GPU has built in, asked for with Vulkan calls of its own (VkImageEffectInfoHUAWEI inside a render pass). HarmonyOS draws its frosted glass only with it.
 // Here the driver's front does it with four small shaders: shrink, blur across, blur down, colours. HarmonyOS asks how large the result shall be; a wide blur is small and enlarged by HarmonyOS itself.
-#include "shrink.comp.h"
-#include "across.comp.h"
-#include "down.frag.h"
+#include "shrink.comp.5.h"
+#include "across.comp.5.h"
+#include "down.frag.5.h"
 #include "all.vert.h"
+#include "shrink.comp.3.h"
+#include "across.comp.3.h"
+#include "down.frag.3.h"
+// The high set keeps HPS away from DDGR's own descriptor sets. A650 only
+// exposes sets 0..3. Keep the pipeline layout and all three shaders in sync.
+static constexpr u32 hps_high=5,hps_low=3;
+static constexpr u32 blur_set(u32 limit){ return limit>hps_high?hps_high:hps_low; }
 struct HpsInfo { u32 sType; const void*pNext; VkImageView src; u32 flip; VkRect2D from,to; float m[9]; }; struct HpsGauss { u32 sType; const void*pNext; float sigma; const u32*mask; const float*look; }; struct HpsSize { u32 sType; const void*pNext; float sigma; u32 more; VkRect2D from,to; VkImageView src; };
 static_assert(offsetof(HpsInfo,from)==0x1c&&offsetof(HpsInfo,m)==0x3c&&offsetof(HpsSize,from)==0x18&&offsetof(HpsGauss,mask)==0x18);
 enum { HPS_GAUSS=0x7fffffd2 };
@@ -35,17 +42,29 @@ API void x_vkCmdPushConstants(VkCommandBuffer c,VkPipelineLayout l,VkShaderStage
  D(vkCmdPushConstants)(c,l,f,o,n,v); }
 // ---- the blur ----
 struct Push { float from[4]; int size[2],taps[2]; float sigma[2],look[2],mask[4]; int at[2],flip; };
-struct Blur { VkDevice d; bool ok; VkSampler smp; VkDescriptorSetLayout set,none; VkPipelineLayout lay; VkPipeline shrink,across; VkShaderModule vs,fs; struct Room { int tid; u32 w,h; VkImage img[2]; VkImageView view[2]; } room[16]; Lock l; }; static Blur blurs[4];
+struct Blur { VkDevice d; u32 set_index; VkPhysicalDeviceMemoryProperties memory; bool ok; VkSampler smp; VkDescriptorSetLayout set,none; VkPipelineLayout lay; VkPipeline shrink,across; VkShaderModule vs,fs; struct Room { int tid; u32 w,h; VkImage img[2]; VkImageView view[2]; } room[16]; Lock l; }; static Blur blurs[4];
 static VkShaderModule module(VkDevice d,const u32*p,size_t n){ VkShaderModuleCreateInfo c={VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; c.codeSize=n; c.pCode=p; VkShaderModule m=VK_NULL_HANDLE; D(vkCreateShaderModule)(d,&c,nullptr,&m); return m; }
 static VkPipeline compute(Blur&b,VkShaderModule m){ VkComputePipelineCreateInfo c={VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; c.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,m,"main"}; c.layout=b.lay; VkPipeline p=VK_NULL_HANDLE; D(vkCreateComputePipelines)(b.d,VK_NULL_HANDLE,1,&c,nullptr,&p); D(vkDestroyShaderModule)(b.d,m,nullptr); return p; }
 static bool blur_init(Blur&b){ VkDevice d=b.d;
+ VkPhysicalDevice pd; u32 count=1; VkResult r=I(vkEnumeratePhysicalDevices)(inst,&count,&pd);
+ if((r!=VK_SUCCESS&&r!=VK_INCOMPLETE)||!count)return false;
+ VkPhysicalDeviceProperties props; I(vkGetPhysicalDeviceProperties)(pd,&props);
+ b.set_index=blur_set(props.limits.maxBoundDescriptorSets);
+ if(b.set_index>=props.limits.maxBoundDescriptorSets)return false;
+ I(vkGetPhysicalDeviceMemoryProperties)(pd,&b.memory);
  VkSamplerCreateInfo s={VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO}; s.magFilter=s.minFilter=VK_FILTER_LINEAR; s.addressModeU=s.addressModeV=s.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; D(vkCreateSampler)(d,&s,nullptr,&b.smp);
  VkDescriptorSetLayoutBinding bi[2]={{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_FRAGMENT_BIT},{1,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT}};
  VkDescriptorSetLayoutCreateInfo l={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; D(vkCreateDescriptorSetLayout)(d,&l,nullptr,&b.none); l.flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; l.bindingCount=2; l.pBindings=bi; D(vkCreateDescriptorSetLayout)(d,&l,nullptr,&b.set);
- VkDescriptorSetLayout sets[6]={b.none,b.none,b.none,b.none,b.none,b.set}; VkPushConstantRange pr={VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(Push)}; VkPipelineLayoutCreateInfo pl={VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,6,sets,1,&pr}; // set 5: HarmonyOS uses the first ones and finds them as it left them
- if(D(vkCreatePipelineLayout)(d,&pl,nullptr,&b.lay))return false; b.shrink=compute(b,module(d,sh_shrink,sizeof sh_shrink)); b.across=compute(b,module(d,sh_across,sizeof sh_across)); b.vs=module(d,sh_all,sizeof sh_all); b.fs=module(d,sh_down,sizeof sh_down); return b.shrink&&b.across&&b.vs&&b.fs; }
+ VkDescriptorSetLayout sets[hps_high+1]; for(u32 j=0;j<b.set_index;j++)sets[j]=b.none; sets[b.set_index]=b.set;
+ VkPushConstantRange pr={VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(Push)}; VkPipelineLayoutCreateInfo pl={VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,b.set_index+1,sets,1,&pr};
+ if(D(vkCreatePipelineLayout)(d,&pl,nullptr,&b.lay))return false;
+ auto shader=[&](const auto&high,const auto&low){ return b.set_index==hps_low?module(d,low,sizeof low):module(d,high,sizeof high); };
+ b.shrink=compute(b,shader(sh_shrink_5,sh_shrink_3));
+ b.across=compute(b,shader(sh_across_5,sh_across_3));
+ b.vs=module(d,sh_all,sizeof sh_all); b.fs=shader(sh_down_5,sh_down_3);
+ return b.shrink&&b.across&&b.vs&&b.fs; }
 // two pictures to work in, one pair for each thread that records: a thread's work goes to one queue, which does one blur after the other; two threads may use two queues at once. A pair that became too small is kept, the GPU may still be at it
-static bool blur_room(Blur&d,Blur::Room&b,u32 w,u32 h){ if(w<=b.w&&h<=b.h)return true; w=((w>b.w?w:b.w)+63)&~63u; h=((h>b.h?h:b.h)+63)&~63u; VkPhysicalDevice pd; u32 n=1; I(vkEnumeratePhysicalDevices)(inst,&n,&pd); VkPhysicalDeviceMemoryProperties mp; I(vkGetPhysicalDeviceMemoryProperties)(pd,&mp); VkImage im[2]; VkImageView v[2];
+static bool blur_room(Blur&d,Blur::Room&b,u32 w,u32 h){ if(w<=b.w&&h<=b.h)return true; w=((w>b.w?w:b.w)+63)&~63u; h=((h>b.h?h:b.h)+63)&~63u; const auto&mp=d.memory; VkImage im[2]; VkImageView v[2];
  for(int i=0;i<2;i++){ VkImageCreateInfo c={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; c.imageType=VK_IMAGE_TYPE_2D; c.format=VK_FORMAT_R16G16B16A16_SFLOAT; c.extent={w,h,1}; c.mipLevels=c.arrayLayers=1; c.samples=VK_SAMPLE_COUNT_1_BIT; c.usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT; if(D(vkCreateImage)(d.d,&c,nullptr,&im[i]))return false; VkMemoryRequirements r; D(vkGetImageMemoryRequirements)(d.d,im[i],&r); u32 t=0; while(t<mp.memoryTypeCount&&!(r.memoryTypeBits>>t&1&&mp.memoryTypes[t].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))t++; VkMemoryAllocateInfo a={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,r.size,t}; VkDeviceMemory m; if(D(vkAllocateMemory)(d.d,&a,nullptr,&m)||D(vkBindImageMemory)(d.d,im[i],m,0))return false;
   VkImageViewCreateInfo vi={VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image=im[i]; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=c.format; vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}; if(D(vkCreateImageView)(d.d,&vi,nullptr,&v[i]))return false; }
  for(int i=0;i<2;i++)b.img[i]=im[i],b.view[i]=v[i]; b.w=w; b.h=h; return true; }
@@ -60,7 +79,7 @@ API void x_vkCmdDrawImageEffectHUAWEI(VkCommandBuffer c,const HpsInfo*i){ auto*g
  // a pass cannot compute: it is ended and begun again. HarmonyOS makes a picture of its own for every blur, nothing is in it yet
  Push u={}; float fw=i->from.extent.width,fh=i->from.extent.height; u.from[0]=i->from.offset.x; u.from[1]=i->from.offset.y; u.from[2]=fw; u.from[3]=fh; u.size[0]=w; u.size[1]=h; u.look[0]=g->look?g->look[0]:1; u.look[1]=g->look?g->look[1]:1; if(g->mask){ u32 m=*g->mask; for(int k=0;k<3;k++)u.mask[k]=(m>>(16-8*k)&255)/255.f; u.mask[3]=(m>>24)/255.f; } u.at[0]=i->to.offset.x; u.at[1]=i->to.offset.y; u.flip=i->flip;
  auto tap=[](float a,float b){ int n=(int)(a/b/2+.99f); return n<1?1:n>16?16:n; }; u.taps[0]=tap(fw,w); u.taps[1]=tap(fh,h);
- const VkShaderStageFlags both=VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_FRAGMENT_BIT; auto bind=[&](VkPipelineBindPoint at,VkImageView from,VkImageLayout fl,VkImageView to){ VkDescriptorImageInfo a={b->smp,from,fl},o={VK_NULL_HANDLE,to,VK_IMAGE_LAYOUT_GENERAL}; VkWriteDescriptorSet ws[2]={{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,0,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&a},{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,1,0,1,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,&o}}; D(vkCmdPushDescriptorSetKHR)(c,at,b->lay,5,to?2:1,ws); };
+ const VkShaderStageFlags both=VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_FRAGMENT_BIT; auto bind=[&](VkPipelineBindPoint at,VkImageView from,VkImageLayout fl,VkImageView to){ VkDescriptorImageInfo a={b->smp,from,fl},o={VK_NULL_HANDLE,to,VK_IMAGE_LAYOUT_GENERAL}; VkWriteDescriptorSet ws[2]={{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,0,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&a},{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,1,0,1,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,&o}}; D(vkCmdPushDescriptorSetKHR)(c,at,b->lay,b->set_index,to?2:1,ws); };
  D(vkCmdEndRenderPass)(c); VkImageMemoryBarrier ib[2]; for(int k=0;k<2;k++)ib[k]={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,im[k],{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
  barrier(c,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,2,ib);
  D(vkCmdBindPipeline)(c,VK_PIPELINE_BIND_POINT_COMPUTE,b->shrink); bind(VK_PIPELINE_BIND_POINT_COMPUTE,i->src,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,v[0]); D(vkCmdPushConstants)(c,b->lay,both,0,sizeof u,&u); D(vkCmdDispatch)(c,(w+7)/8,(h+7)/8,1); barrier(c,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
