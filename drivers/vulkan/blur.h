@@ -14,7 +14,7 @@ static constexpr u32 blur_set(u32 limit){ return limit>hps_high?hps_high:hps_low
 struct HpsInfo { u32 sType; const void*pNext; VkImageView src; u32 flip; VkRect2D from,to; float m[9]; }; struct HpsGauss { u32 sType; const void*pNext; float sigma; const u32*mask; const float*look; }; struct HpsSize { u32 sType; const void*pNext; float sigma; u32 more; VkRect2D from,to; VkImageView src; };
 static_assert(offsetof(HpsInfo,from)==0x1c&&offsetof(HpsInfo,m)==0x3c&&offsetof(HpsSize,from)==0x18&&offsetof(HpsGauss,mask)==0x18);
 enum { HPS_GAUSS=0x7fffffd2 };
-API VkResult x_vkQueryHpsEffectTypeHUAWEI(VkDevice,u32*n,u32*o){ if(o&&*n)o[0]=HPS_GAUSS; *n=1; return VK_SUCCESS; }
+API VkResult x_vkQueryHpsEffectTypeHUAWEI(VkDevice,u32*n,u32*o){ if(!ThisGpuQuirks().hpsBlur){ *n=0; return VK_SUCCESS; } if(o&&*n)o[0]=HPS_GAUSS; *n=1; return VK_SUCCESS; }
 static u32 small(u32 n,float sigma){ u32 s=1; while(sigma/s>=8&&s<32)s*=2; u32 r=(n+s-1)/s,least=n<8?n:8; r=r<least?least:r; return r?r:1; }
 API void x_vkGetBlurImageSizeHUAWEI(VkDevice,const HpsSize*i,VkRect2D*o){ o->offset={0,0}; o->extent={small(i->to.extent.width,i->sigma),small(i->to.extent.height,i->sigma)}; }
 // ---- what is known of the render passes, and of the pass each command buffer is in ----
