@@ -7,13 +7,17 @@
 #include <vulkan/vk_icd.h>
 #include <pthread.h>
 #include "link.h"
+#include "gpu_quirks.h"
 extern "C" int HiLogPrint(int type,int level,unsigned domain,const char*tag,const char*fmt,...);
 #define LOG(l,...) HiLogPrint(3,l,0xD001400,"mshvk",__VA_ARGS__)
 enum { ST_NATIVE_BUFFER=1000453001, ST_SWAPCHAIN_IMAGE=1000453002 }; // VK_OHOS_native_buffer is not in the public headers
 struct VkNativeBufferOHOS { VkStructureType sType; const void*pNext; BufferHandle*handle; };
 #define API static VKAPI_ATTR
 static PFN_vkGetInstanceProcAddr tu_gipa; static PFN_GetPhysicalDeviceProcAddr tu_gpdpa; static PFN_vkGetDeviceProcAddr tu_gdpa; static VkInstance inst; static VkDevice dev0;
-static bool mali; static bool load(){ static bool ok=[]{ int k=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC); if(k>=0)close(k); mali=k<0; void*l=dlopen(k>=0?"/vendor/lib64/passthrough/vulkan.tu.so":"/vendor/lib64/passthrough/vulkan.mali.so",RTLD_NOW|RTLD_LOCAL); if(!l){ LOG(6,"no driver: %{public}s",dlerror()); return false; } tu_gipa=(PFN_vkGetInstanceProcAddr)dlsym(l,"vk_icdGetInstanceProcAddr"); tu_gpdpa=(PFN_GetPhysicalDeviceProcAddr)dlsym(l,"vk_icdGetPhysicalDeviceProcAddr"); auto neg=(VkResult(*)(u32*))dlsym(l,"vk_icdNegotiateLoaderICDInterfaceVersion"); u32 v=5; if(neg)neg(&v); return tu_gipa!=nullptr; }(); return ok; }
+static bool mali; static bool load(){ static bool ok=[]{ int k=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC); if(k>=0)close(k); mali=k<0;
+  // Some GPUs (Adreno 640 on old KGSL kernels) must draw from system memory without UBWC: TU_DEBUG for Turnip, read before it is loaded
+  if(k>=0&&ThisGpuQuirks().turnipSystemMemory)setenv("TU_DEBUG","sysmem,noubwc",0);
+  void*l=dlopen(k>=0?"/vendor/lib64/passthrough/vulkan.tu.so":"/vendor/lib64/passthrough/vulkan.mali.so",RTLD_NOW|RTLD_LOCAL); if(!l){ LOG(6,"no driver: %{public}s",dlerror()); return false; } tu_gipa=(PFN_vkGetInstanceProcAddr)dlsym(l,"vk_icdGetInstanceProcAddr"); tu_gpdpa=(PFN_GetPhysicalDeviceProcAddr)dlsym(l,"vk_icdGetPhysicalDeviceProcAddr"); auto neg=(VkResult(*)(u32*))dlsym(l,"vk_icdNegotiateLoaderICDInterfaceVersion"); u32 v=5; if(neg)neg(&v); return tu_gipa!=nullptr; }(); return ok; }
 #define I(n) ((PFN_##n)tu_gipa(inst,#n))                                                        // the driver's own function
 #define D(n) ([]{ static PFN_##n f; if(!f)f=(PFN_##n)tu_gdpa(dev0,#n); return f; }())
 static const VkBaseInStructure*find(const void*p,int t){ for(auto*s=(const VkBaseInStructure*)p;s;s=s->pNext)if((int)s->sType==t)return s; return nullptr; }
